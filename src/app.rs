@@ -4,6 +4,7 @@ use std::sync::mpsc::Receiver;
 
 use eframe::egui::{self, Color32, RichText, Ui};
 
+use crate::capture::{self, Capture, Outcome};
 use crate::format;
 use crate::history::History;
 use crate::metrics::{DiskSample, GpuSample, NetworkSample, Snapshot};
@@ -12,6 +13,8 @@ use crate::widgets::{self, chart, colors, device_tile, stat, ChartLine};
 
 #[derive(Clone, PartialEq, Eq)]
 enum Selection {
+    /// CPU, Memory, GPU and the main network adapter side by side.
+    Overview,
     Cpu,
     Memory,
     Disk(String),
@@ -25,6 +28,9 @@ pub struct MonitorApp {
     history: History,
     selected: Selection,
     show_per_core: bool,
+    capture: Capture,
+    /// Screen rect of the chart area in the last frame (what gets saved).
+    content_rect: egui::Rect,
 }
 
 // History keys.
@@ -38,6 +44,16 @@ fn k_gpu(id: &str, m: &str) -> String {
     format!("gpu:{id}:{m}")
 }
 
+fn gpu_title(g: &GpuSample) -> String {
+    format!("GPU {}", g.id.trim_start_matches("gpu"))
+}
+
+/// The adapter carrying the most traffic since boot (usually the physical
+/// Ethernet / Wi-Fi card, not a virtual switch).
+fn primary_network(s: &Snapshot) -> Option<&NetworkSample> {
+    s.networks.iter().max_by_key(|n| n.total_rx + n.total_tx)
+}
+
 impl MonitorApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
@@ -45,8 +61,10 @@ impl MonitorApp {
             rx: sampler::spawn(cc.egui_ctx.clone()),
             latest: None,
             history: History::default(),
-            selected: Selection::Cpu,
+            selected: Selection::Overview,
             show_per_core: false,
+            capture: Capture::default(),
+            content_rect: egui::Rect::NOTHING,
         }
     }
 
@@ -88,6 +106,18 @@ impl MonitorApp {
         let h = &self.history;
         let mut clicked: Option<Selection> = None;
 
+        let overview = ui.add_sized(
+            [ui.available_width(), 34.0],
+            egui::SelectableLabel::new(
+                self.selected == Selection::Overview,
+                RichText::new("Overview").size(16.0).strong(),
+            ),
+        );
+        if overview.clicked() {
+            clicked = Some(Selection::Overview);
+        }
+        ui.add_space(4.0);
+
         let mut tile = |ui: &mut Ui, sel: Selection, title: &str, sub: String, key: &str, max: f64, color: Color32| {
             let r = device_tile(ui, self.selected == sel, title, &sub, h.get(key), max, color);
             if r.clicked() {
@@ -118,6 +148,17 @@ impl MonitorApp {
             100.0,
             colors::MEMORY,
         );
+        for g in &s.gpus {
+            tile(
+                ui,
+                Selection::Gpu(g.id.clone()),
+                &gpu_title(g),
+                format!("{}  {}", format::percent(g.usage), g.name),
+                &k_gpu(&g.id, "usage"),
+                100.0,
+                colors::GPU,
+            );
+        }
         for d in &s.disks {
             tile(
                 ui,
@@ -147,17 +188,107 @@ impl MonitorApp {
                 colors::NET_RX,
             );
         }
-        for g in &s.gpus {
-            tile(
-                ui,
-                Selection::Gpu(g.id.clone()),
-                &format!("GPU {}", g.id.trim_start_matches("gpu")),
-                format!("{}  {}", format::percent(g.usage), g.name),
-                &k_gpu(&g.id, "usage"),
-                100.0,
-                colors::GPU,
-            );
+        if let Some(sel) = clicked {
+            self.selected = sel;
         }
+    }
+
+    /// 2×2 grid: CPU, Memory / GPU, main network adapter.
+    fn overview(&mut self, ui: &mut Ui, s: &Snapshot) {
+        let h = &self.history;
+        let gap = 12.0;
+        let cell_h = ((ui.available_height() - gap) / 2.0).max(180.0);
+        let mut clicked: Option<Selection> = None;
+
+        let cpu_card = |ui: &mut Ui| {
+            overview_card(
+                ui,
+                cell_h,
+                "CPU",
+                format::percent(s.cpu.usage),
+                format!("{}  ·  {}", s.cpu.brand, format::mhz(s.cpu.frequency_mhz)),
+                "ov_cpu",
+                &[ChartLine { name: "CPU", data: h.get("cpu"), color: colors::CPU }],
+                Some(100.0),
+                format::percent,
+            )
+            .then_some(Selection::Cpu)
+        };
+        let mem_card = |ui: &mut Ui| {
+            let m = &s.memory;
+            overview_card(
+                ui,
+                cell_h,
+                "Memory",
+                format::percent(m.used_percent()),
+                format!(
+                    "{} / {} in use  ·  {} available",
+                    format::bytes(m.used as f64),
+                    format::bytes(m.total as f64),
+                    format::bytes(m.available as f64)
+                ),
+                "ov_mem",
+                &[ChartLine { name: "Memory", data: h.get("mem"), color: colors::MEMORY }],
+                Some(100.0),
+                format::percent,
+            )
+            .then_some(Selection::Memory)
+        };
+        let gpu_card = |ui: &mut Ui| match s.gpus.first() {
+            Some(g) => {
+                let key = k_gpu(&g.id, "usage");
+                overview_card(
+                    ui,
+                    cell_h,
+                    &format!("{}  {}", gpu_title(g), g.name),
+                    format::percent(g.usage),
+                    format!(
+                        "VRAM {} / {}",
+                        format::bytes(g.dedicated_used as f64),
+                        format::bytes(g.dedicated_total as f64)
+                    ),
+                    "ov_gpu",
+                    &[ChartLine { name: "GPU", data: h.get(&key), color: colors::GPU }],
+                    Some(100.0),
+                    format::percent,
+                )
+                .then(|| Selection::Gpu(g.id.clone()))
+            }
+            None => {
+                empty_card(ui, cell_h, "GPU", "No GPU detected");
+                None
+            }
+        };
+        let net_card = |ui: &mut Ui| match primary_network(s) {
+            Some(n) => {
+                let (rk, tk) = (k_net(&n.name, "rx"), k_net(&n.name, "tx"));
+                overview_card(
+                    ui,
+                    cell_h,
+                    &n.name,
+                    format!("R: {}", format::bits_per_sec(n.rx_bytes_per_sec)),
+                    format!("S: {}", format::bits_per_sec(n.tx_bytes_per_sec)),
+                    "ov_net",
+                    &[
+                        ChartLine { name: "Receive", data: h.get(&rk), color: colors::NET_RX },
+                        ChartLine { name: "Send", data: h.get(&tk), color: colors::NET_TX },
+                    ],
+                    None,
+                    format::bits_per_sec,
+                )
+                .then(|| Selection::Network(n.name.clone()))
+            }
+            None => {
+                empty_card(ui, cell_h, "Network", "No active network adapter");
+                None
+            }
+        };
+
+        ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+        ui.columns(2, |c| {
+            clicked = clicked.take().or(cpu_card(&mut c[0])).or(gpu_card(&mut c[0]));
+            clicked = clicked.take().or(mem_card(&mut c[1])).or(net_card(&mut c[1]));
+        });
 
         if let Some(sel) = clicked {
             self.selected = sel;
@@ -487,11 +618,104 @@ impl MonitorApp {
     }
 }
 
+impl MonitorApp {
+    /// "Save chart" button (also Ctrl+S) plus the result of the last save.
+    fn capture_controls(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        // bottom_up layout: items are listed bottom first.
+        if let Some((outcome, at)) = &self.capture.last {
+            if at.elapsed().as_secs() < 8 {
+                match outcome {
+                    Outcome::Saved(path) => {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        if ui
+                            .link(RichText::new(format!("Saved {name}")).small())
+                            .on_hover_text(format!("{}\nClick to show in folder", path.display()))
+                            .clicked()
+                        {
+                            capture::reveal(path);
+                        }
+                    }
+                    Outcome::Failed(e) => {
+                        ui.label(RichText::new(format!("Save failed: {e}")).small().color(Color32::LIGHT_RED));
+                    }
+                }
+                ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            }
+        }
+
+        let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
+        let pressed = ctx.input_mut(|i| i.consume_shortcut(&shortcut));
+        let button = ui
+            .add_enabled(
+                !self.capture.busy(),
+                egui::Button::new(RichText::new("Save chart").size(15.0))
+                    .min_size(egui::vec2(ui.available_width(), 32.0)),
+            )
+            .on_hover_text(format!(
+                "Save the charts on screen as PNG (Ctrl+S)\n{}",
+                capture::output_dir().display()
+            ));
+        if (button.clicked() || pressed) && self.content_rect.is_positive() {
+            self.capture.request(ctx, self.content_rect);
+        }
+    }
+}
+
+fn card_frame(ui: &Ui) -> egui::Frame {
+    egui::Frame::group(ui.style())
+        .fill(ui.visuals().faint_bg_color)
+        .inner_margin(egui::Margin::same(10))
+}
+
+/// One cell of the overview grid. Returns true when "Details" is clicked.
+#[allow(clippy::too_many_arguments)]
+fn overview_card(
+    ui: &mut Ui,
+    height: f32,
+    title: &str,
+    value: String,
+    subtitle: String,
+    chart_id: &str,
+    lines: &[ChartLine<'_>],
+    y_max: Option<f64>,
+    fmt: fn(f64) -> String,
+) -> bool {
+    let mut clicked = false;
+    card_frame(ui).show(ui, |ui| {
+        // Frame margins (2×10) + stroke are outside the content height.
+        let inner_h = height - 22.0;
+        ui.set_height(inner_h);
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(RichText::new(title).size(17.0).strong()).truncate());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                clicked = ui.link("Details ›").clicked();
+                ui.label(RichText::new(value).size(20.0).strong());
+            });
+        });
+        ui.add(egui::Label::new(RichText::new(subtitle).weak()).truncate());
+        ui.add_space(4.0);
+        let chart_h = (ui.available_height() - 4.0).max(60.0);
+        chart(ui, chart_id, chart_h, lines, y_max, fmt);
+    });
+    clicked
+}
+
+fn empty_card(ui: &mut Ui, height: f32, title: &str, message: &str) {
+    card_frame(ui).show(ui, |ui| {
+        ui.set_height(height - 22.0);
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(title).size(17.0).strong());
+        ui.centered_and_justified(|ui| ui.label(RichText::new(message).weak()));
+    });
+}
+
 impl eframe::App for MonitorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(s) = self.rx.try_recv() {
             self.ingest(s);
         }
+        self.capture.poll(ctx);
 
         let Some(snapshot) = self.latest.clone() else {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -503,15 +727,15 @@ impl eframe::App for MonitorApp {
             return;
         };
 
-        // If the selected device disappeared (e.g. USB NIC unplugged), go back to CPU.
+        // If the selected device disappeared (e.g. USB NIC unplugged), go back to the overview.
         let exists = match &self.selected {
-            Selection::Cpu | Selection::Memory => true,
+            Selection::Overview | Selection::Cpu | Selection::Memory => true,
             Selection::Disk(id) => snapshot.disks.iter().any(|d| &d.id == id),
             Selection::Network(n) => snapshot.networks.iter().any(|x| &x.name == n),
             Selection::Gpu(id) => snapshot.gpus.iter().any(|g| &g.id == id),
         };
         if !exists {
-            self.selected = Selection::Cpu;
+            self.selected = Selection::Overview;
         }
 
         egui::SidePanel::left("devices")
@@ -519,14 +743,28 @@ impl eframe::App for MonitorApp {
             .exact_width(270.0)
             .show(ctx, |ui| {
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    self.sidebar(ui, &snapshot);
+                // Save button pinned to the bottom; the device list fills the rest.
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.add_space(4.0);
+                    self.capture_controls(ui, ctx);
+                    ui.separator();
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            self.sidebar(ui, &snapshot);
+                        });
+                    });
                 });
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let central = egui::CentralPanel::default().show(ctx, |ui| {
+            if self.selected == Selection::Overview {
+                // Fills the panel exactly, so no scroll area.
+                self.overview(ui, &snapshot);
+                return;
+            }
             egui::ScrollArea::vertical().show(ui, |ui| match self.selected.clone() {
+                Selection::Overview => {}
                 Selection::Cpu => self.cpu_view(ui, &snapshot),
                 Selection::Memory => self.memory_view(ui, &snapshot),
                 Selection::Disk(id) => {
@@ -546,5 +784,6 @@ impl eframe::App for MonitorApp {
                 }
             });
         });
+        self.content_rect = central.response.rect;
     }
 }

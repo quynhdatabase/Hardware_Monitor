@@ -10,6 +10,9 @@
 | Network | gửi/nhận (bps), tổng, MAC, IP | `sysinfo` |
 | GPU | % tổng + từng engine (3D, Copy, Video…), VRAM dedicated/shared | PDH `\GPU Engine(*)`, DXGI |
 
+Nút **Save chart** (hoặc `Ctrl+S`) lưu vùng biểu đồ đang hiển thị thành
+`hw_cap_YYYYMMDD_HHMMSS.png` (PNG nén nhanh) vào `Pictures\Hardware Monitor`.
+
 ## Chạy
 
 ```powershell
